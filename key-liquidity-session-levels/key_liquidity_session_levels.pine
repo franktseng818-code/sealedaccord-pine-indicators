@@ -1,0 +1,346 @@
+//@version=6
+// Key Liquidity & Session Levels
+// For market-structure visualization only. Not financial advice (NFA).
+indicator("Key Liquidity & Session Levels", shorttitle = "LiqSession", overlay = true, max_lines_count = 200, max_labels_count = 200, max_boxes_count = 80, max_bars_back = 500)
+
+// ═════ Palette ═════
+color C_GOLD  = color.rgb(201, 165, 76)
+color C_GOLD2 = color.rgb(168, 130, 63)
+color C_BG    = color.rgb(8, 8, 8)
+color C_TEXT  = color.rgb(236, 228, 210)
+color C_MUTED = color.rgb(152, 140, 114)
+color C_BULL  = color.rgb(38, 166, 154)
+color C_BEAR  = color.rgb(220, 92, 105)
+color C_AMBER = color.rgb(221, 153, 62)
+color C_SLATE = color.rgb(105, 122, 145)
+
+// ═════ Language (display text only; calculations are not affected) ═════
+grpLang = "Language / 語言"
+i_lang  = input.string("English", "Language / 語言", options = ["English", "繁體中文", "简体中文"], group = grpLang, tooltip = "Language for on-chart labels, tooltips and the dashboard. Settings titles and alert names stay in English.")
+
+f_tr(string en, string tc, string sc) =>
+    i_lang == "繁體中文" ? tc : i_lang == "简体中文" ? sc : en
+
+// ═════ Inputs ═════
+grpLv = "Key Levels"
+grpSs = "Sessions (UTC)"
+grpEq = "Equal Highs / Lows"
+grpUi = "Style & Dashboard"
+
+showPD     = input.bool(true, "Previous Day High / Low (PDH / PDL)", group = grpLv)
+showPW     = input.bool(true, "Previous Week High / Low (PWH / PWL)", group = grpLv)
+showSweeps = input.bool(true, "Mark sweeps (wick through, close back inside)", group = grpLv, tooltip = "A sweep is printed once per level, on a closed bar, when price trades beyond the level but closes back on the original side. A close beyond the level marks it as broken (dotted).")
+
+showAsia   = input.bool(true, "Asia", inline = "as", group = grpSs)
+asiaSess   = input.session("0000-0800", "", inline = "as", group = grpSs)
+showLondon = input.bool(true, "London", inline = "ld", group = grpSs)
+londonSess = input.session("0700-1600", "", inline = "ld", group = grpSs)
+showNY     = input.bool(true, "New York", inline = "ny", group = grpSs)
+nySess     = input.session("1230-2100", "", inline = "ny", group = grpSs, tooltip = "Windows are in UTC. Adjust for daylight-saving if you prefer exchange-local hours.")
+keepSess   = input.int(5, "Sessions kept per market", minval = 1, maxval = 20, group = grpSs)
+maxSessTf  = input.int(60, "Draw session boxes up to (minutes)", minval = 1, maxval = 240, group = grpSs)
+
+showEq     = input.bool(true, "Detect Equal Highs / Lows", group = grpEq)
+pivLen     = input.int(5, "Pivot length", minval = 2, maxval = 20, group = grpEq)
+atrLen     = input.int(14, "ATR length", minval = 2, maxval = 100, group = grpEq)
+tolMult    = input.float(0.10, "Tolerance (× ATR)", minval = 0.01, maxval = 1.0, step = 0.01, group = grpEq, tooltip = "Two swing points count as equal when their distance is within this fraction of ATR at the time of the second swing.")
+eqLookback = input.int(150, "Max bars between swings", minval = 10, maxval = 300, group = grpEq)
+maxPools   = input.int(4, "Active pools per side", minval = 1, maxval = 10, group = grpEq)
+
+showDash   = input.bool(true, "Show dashboard", group = grpUi)
+dashPos    = input.string("Top Right", "Dashboard position", options = ["Top Left", "Top Right", "Bottom Left", "Bottom Right"], group = grpUi)
+dashSize   = input.string("Small", "Dashboard text", options = ["Tiny", "Small", "Normal"], group = grpUi)
+
+// ═════ Helpers ═════
+f_pos(string s) =>
+    switch s
+        "Top Left"    => position.top_left
+        "Top Right"   => position.top_right
+        "Bottom Left" => position.bottom_left
+        => position.bottom_right
+
+f_size(string s) =>
+    switch s
+        "Tiny"   => size.tiny
+        "Normal" => size.normal
+        => size.small
+
+f_dist(float lvl) =>
+    string s = "—"
+    if not na(lvl) and close != 0
+        float d = (lvl - close) / close * 100
+        s := (d >= 0 ? "+" : "") + str.tostring(d, "0.00") + "%"
+    s
+
+int barMs  = nz(time_close - time, 60000)
+int rightX = time_close + barMs * 6
+
+// ═════ Key levels: PDH / PDL / PWH / PWL ═════
+type Lvl
+    string tag
+    bool   isHigh
+    color  col
+    string lnStyle
+    line   ln
+    label  lb
+    float  price
+    bool   swept  = false
+    bool   broken = false
+
+method reset(Lvl l, float p) =>
+    if not na(l.ln)
+        l.ln.delete()
+    if not na(l.lb)
+        l.lb.delete()
+    l.price  := p
+    l.swept  := false
+    l.broken := false
+    if not na(p)
+        l.ln := line.new(time, p, time_close, p, xloc = xloc.bar_time, extend = extend.right, color = color.new(l.col, 15), style = l.lnStyle, width = 1)
+        l.lb := label.new(rightX, p, l.tag, xloc = xloc.bar_time, style = label.style_label_left, color = color.new(C_BG, 100), textcolor = l.col, size = size.normal)
+    l.price
+
+method checkSweep(Lvl l, bool draw) =>
+    bool hit = false
+    if not na(l.price) and not l.broken and barstate.isconfirmed
+        if l.isHigh
+            if close > l.price
+                l.broken := true
+                l.ln.set_style(line.style_dotted)
+            else if high > l.price and not l.swept
+                l.swept := true
+                hit := true
+        else
+            if close < l.price
+                l.broken := true
+                l.ln.set_style(line.style_dotted)
+            else if low < l.price and not l.swept
+                l.swept := true
+                hit := true
+    if hit and draw
+        label.new(time, l.isHigh ? high : low, "✕ " + l.tag, xloc = xloc.bar_time, style = l.isHigh ? label.style_label_down : label.style_label_up, color = color.new(l.col, 82), textcolor = l.col, size = size.normal, tooltip = l.tag + f_tr(" swept at ", " 被掃，價位 ", " 被扫，价位 ") + str.tostring(l.price, format.mintick) + f_tr(" — traded beyond, closed back inside", " — 價格穿過後收回原側", " — 价格穿过后收回原侧"))
+    hit
+
+method status(Lvl l) =>
+    l.broken ? l.tag + f_tr(" · broken", " · 已突破", " · 已突破") : l.swept ? l.tag + f_tr(" · swept", " · 已掃過", " · 已扫过") : l.tag
+
+[pdh, pdl] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[pwh, pwl] = request.security(syminfo.tickerid, "W", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+
+bool tfBelowD = timeframe.in_seconds() < 86400
+bool tfBelowW = timeframe.in_seconds() < 604800
+bool newDay   = timeframe.change("D")
+bool newWeek  = timeframe.change("W")
+
+var Lvl pdhL = Lvl.new(tag = "PDH", isHigh = true,  col = C_GOLD,  lnStyle = line.style_solid)
+var Lvl pdlL = Lvl.new(tag = "PDL", isHigh = false, col = C_GOLD,  lnStyle = line.style_solid)
+var Lvl pwhL = Lvl.new(tag = "PWH", isHigh = true,  col = C_AMBER, lnStyle = line.style_dashed)
+var Lvl pwlL = Lvl.new(tag = "PWL", isHigh = false, col = C_AMBER, lnStyle = line.style_dashed)
+
+bool pdOn = showPD and tfBelowD
+bool pwOn = showPW and tfBelowW
+
+if pdOn and (newDay or (na(pdhL.price) and not na(pdh)))
+    pdhL.reset(pdh)
+    pdlL.reset(pdl)
+if pwOn and (newWeek or (na(pwhL.price) and not na(pwh)))
+    pwhL.reset(pwh)
+    pwlL.reset(pwl)
+
+bool pdhSweep = pdOn ? pdhL.checkSweep(showSweeps) : false
+bool pdlSweep = pdOn ? pdlL.checkSweep(showSweeps) : false
+bool pwhSweep = pwOn ? pwhL.checkSweep(showSweeps) : false
+bool pwlSweep = pwOn ? pwlL.checkSweep(showSweeps) : false
+
+if barstate.islast
+    if pdOn and not na(pdhL.lb)
+        pdhL.lb.set_x(rightX)
+        pdlL.lb.set_x(rightX)
+    if pwOn and not na(pwhL.lb)
+        pwhL.lb.set_x(rightX)
+        pwlL.lb.set_x(rightX)
+
+// ═════ Sessions ═════
+type Sess
+    string     name
+    color      col
+    box        bx
+    float      hi
+    float      lo
+    array<box> hist
+
+method track(Sess s, bool inS, bool started, bool draw) =>
+    if started and draw
+        s.hi := high
+        s.lo := low
+        s.bx := box.new(time, high, time_close, low, xloc = xloc.bar_time, bgcolor = color.new(s.col, 93), border_color = color.new(s.col, 55), border_width = 1, text = s.name, text_size = size.small, text_color = color.new(s.col, 25), text_halign = text.align_left, text_valign = text.align_top)
+        s.hist.push(s.bx)
+        if s.hist.size() > keepSess
+            s.hist.shift().delete()
+    else if inS and draw and not na(s.bx)
+        s.hi := math.max(s.hi, high)
+        s.lo := math.min(s.lo, low)
+        s.bx.set_top(s.hi)
+        s.bx.set_bottom(s.lo)
+        s.bx.set_right(time_close)
+    inS
+
+f_in(string sess) =>
+    not na(time(timeframe.period, sess, "UTC"))
+
+bool asiaIn   = f_in(asiaSess)
+bool londonIn = f_in(londonSess)
+bool nyIn     = f_in(nySess)
+bool sessTfOk = timeframe.in_seconds() <= maxSessTf * 60
+
+var Sess asiaS   = Sess.new(name = f_tr("Asia", "亞洲", "亚洲"),     col = C_SLATE, hist = array.new<box>())
+var Sess londonS = Sess.new(name = f_tr("London", "倫敦", "伦敦"),   col = C_GOLD,  hist = array.new<box>())
+var Sess nyS     = Sess.new(name = f_tr("New York", "紐約", "纽约"), col = C_BULL,  hist = array.new<box>())
+
+asiaS.track(asiaIn, asiaIn and not asiaIn[1], showAsia and sessTfOk)
+londonS.track(londonIn, londonIn and not londonIn[1], showLondon and sessTfOk)
+nyS.track(nyIn, nyIn and not nyIn[1], showNY and sessTfOk)
+
+string sessNow = ""
+if asiaIn
+    sessNow += f_tr("Asia", "亞洲", "亚洲")
+if londonIn
+    sessNow += (sessNow == "" ? "" : " / ") + f_tr("London", "倫敦", "伦敦")
+if nyIn
+    sessNow += (sessNow == "" ? "" : " / ") + f_tr("New York", "紐約", "纽约")
+if sessNow == ""
+    sessNow := f_tr("Off-session", "非交易時段", "非交易时段")
+
+// ═════ Equal Highs / Equal Lows ═════
+type Piv
+    float price
+    int   t
+    int   idx
+
+type Pool
+    float price
+    bool  isHigh
+    line  ln
+    label lb
+
+var array<Piv>  pivH   = array.new<Piv>()
+var array<Piv>  pivL   = array.new<Piv>()
+var array<Pool> poolsH = array.new<Pool>()
+var array<Pool> poolsL = array.new<Pool>()
+
+float atrV = ta.atr(atrLen)
+float ph   = ta.pivothigh(high, pivLen, pivLen)
+float pl   = ta.pivotlow(low, pivLen, pivLen)
+
+// true when no bar between the two swings traded beyond the pool level
+f_clean(int fromOff, int toOff, float lvl, bool isHigh) =>
+    bool ok = true
+    if toOff >= fromOff
+        for k = fromOff to toOff
+            if isHigh ? high[k] > lvl : low[k] < lvl
+                ok := false
+                break
+    ok
+
+f_mitigate(array<Pool> pools, bool isHigh) =>
+    bool hit = false
+    int n = pools.size()
+    if n > 0
+        for i = n - 1 to 0
+            Pool p = pools.get(i)
+            bool taken = barstate.isconfirmed and (isHigh ? high > p.price : low < p.price)
+            p.ln.set_x2(time)
+            if taken
+                p.ln.set_style(line.style_dotted)
+                p.lb.set_text((isHigh ? "EQH" : "EQL") + " ✕")
+                pools.remove(i)
+                hit := true
+    hit
+
+f_findPool(array<Piv> pivs, array<Pool> pools, float newP, bool isHigh, bool enabled) =>
+    bool made = false
+    int n = pivs.size()
+    float atrAtPiv = atrV[pivLen]
+    if enabled and n > 0 and not na(atrAtPiv)
+        float tol  = atrAtPiv * tolMult
+        int newIdx = bar_index - pivLen
+        for i = n - 1 to 0
+            Piv p = pivs.get(i)
+            if newIdx - p.idx > eqLookback
+                break
+            if math.abs(newP - p.price) <= tol
+                float lvl = isHigh ? math.max(newP, p.price) : math.min(newP, p.price)
+                if f_clean(pivLen + 1, bar_index - p.idx - 1, lvl, isHigh)
+                    color c = isHigh ? C_BEAR : C_BULL
+                    string tag = isHigh ? "EQH" : "EQL"
+                    line ln = line.new(p.t, lvl, time, lvl, xloc = xloc.bar_time, color = color.new(c, 25), style = line.style_dashed, width = 1)
+                    label lb = label.new(time[pivLen], lvl, tag, xloc = xloc.bar_time, style = isHigh ? label.style_label_down : label.style_label_up, color = color.new(c, 85), textcolor = c, size = size.normal, tooltip = tag + f_tr(" liquidity pool at ", " 流動性池，價位 ", " 流动性池，价位 ") + str.tostring(lvl, format.mintick) + f_tr(" (ATR tolerance ", "（ATR 容許誤差 ", "（ATR 容许误差 ") + str.tostring(tol, format.mintick) + ")")
+                    pools.push(Pool.new(lvl, isHigh, ln, lb))
+                    if pools.size() > maxPools
+                        Pool old = pools.shift()
+                        old.ln.delete()
+                        old.lb.delete()
+                    made := true
+                    break
+    made
+
+f_nearest(array<Pool> pools) =>
+    float best = na
+    for p in pools
+        if na(best) or math.abs(p.price - close) < math.abs(best - close)
+            best := p.price
+    best
+
+bool eqhSweep = false
+bool eqlSweep = false
+if showEq
+    eqhSweep := f_mitigate(poolsH, true)
+    eqlSweep := f_mitigate(poolsL, false)
+
+// Called on every bar; acts only when a new swing is confirmed, as before.
+f_findPool(pivH, poolsH, ph, true, showEq and not na(ph))
+if showEq and not na(ph)
+    pivH.push(Piv.new(ph, time[pivLen], bar_index - pivLen))
+    if pivH.size() > 30
+        pivH.shift()
+f_findPool(pivL, poolsL, pl, false, showEq and not na(pl))
+if showEq and not na(pl)
+    pivL.push(Piv.new(pl, time[pivLen], bar_index - pivLen))
+    if pivL.size() > 30
+        pivL.shift()
+
+// ═════ Dashboard ═════
+var table dash = table.new(f_pos(dashPos), 3, 9, bgcolor = C_BG, border_width = 0, frame_color = color.new(C_GOLD, 40), frame_width = 1)
+
+f_cell(int c, int r, string txt, color tc, string align) =>
+    table.cell(dash, c, r, txt, text_color = tc, bgcolor = C_BG, text_size = f_size(dashSize), text_halign = align)
+
+f_row(int r, string name, float lvl, color nameCol) =>
+    f_cell(0, r, name, nameCol, text.align_left)
+    f_cell(1, r, na(lvl) ? "—" : str.tostring(lvl, format.mintick), C_TEXT, text.align_right)
+    f_cell(2, r, f_dist(lvl), na(lvl) ? C_MUTED : lvl >= close ? C_BEAR : C_BULL, text.align_right)
+
+if showDash and barstate.islast
+    f_cell(0, 0, "Key Liquidity & Sessions", C_GOLD, text.align_left)
+    f_cell(1, 0, "", C_GOLD, text.align_right)
+    f_cell(2, 0, "", C_GOLD, text.align_right)
+    f_cell(0, 1, f_tr("Session", "時段", "时段"), C_MUTED, text.align_left)
+    f_cell(1, 1, sessNow, C_TEXT, text.align_right)
+    f_cell(2, 1, "UTC", C_MUTED, text.align_right)
+    f_row(2, pdhL.status(), pdOn ? pdhL.price : na, C_GOLD)
+    f_row(3, pdlL.status(), pdOn ? pdlL.price : na, C_GOLD)
+    f_row(4, pwhL.status(), pwOn ? pwhL.price : na, C_AMBER)
+    f_row(5, pwlL.status(), pwOn ? pwlL.price : na, C_AMBER)
+    f_row(6, f_tr("EQH (nearest)", "EQH（最近）", "EQH（最近）"), showEq ? f_nearest(poolsH) : na, C_BEAR)
+    f_row(7, f_tr("EQL (nearest)", "EQL（最近）", "EQL（最近）"), showEq ? f_nearest(poolsL) : na, C_BULL)
+    f_cell(0, 8, f_tr("Visualization only · NFA", "僅供圖表參考 · 非投資建議", "仅供图表参考 · 非投资建议"), C_MUTED, text.align_left)
+    f_cell(1, 8, "", C_MUTED, text.align_right)
+    f_cell(2, 8, "", C_MUTED, text.align_right)
+
+// ═════ Alerts ═════
+alertcondition(pdhSweep, "PDH sweep", "Liquidity & Sessions: PDH swept on {{ticker}} ({{interval}})")
+alertcondition(pdlSweep, "PDL sweep", "Liquidity & Sessions: PDL swept on {{ticker}} ({{interval}})")
+alertcondition(pwhSweep, "PWH sweep", "Liquidity & Sessions: PWH swept on {{ticker}} ({{interval}})")
+alertcondition(pwlSweep, "PWL sweep", "Liquidity & Sessions: PWL swept on {{ticker}} ({{interval}})")
+alertcondition(eqhSweep, "EQH taken", "Liquidity & Sessions: equal-highs pool taken on {{ticker}} ({{interval}})")
+alertcondition(eqlSweep, "EQL taken", "Liquidity & Sessions: equal-lows pool taken on {{ticker}} ({{interval}})")

@@ -1,0 +1,709 @@
+//@version=6
+// SealedAccord SMC Suite [v1.0]
+// Original work by SealedAccord. Market-structure visualisation only. Not financial advice.
+// Non-repainting: structure, zones and setups are evaluated on confirmed (closed) bars only.
+indicator("SealedAccord SMC Suite", shorttitle = "SA SMC", overlay = true, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+// ───────────────────────── Palette (black / gold, no purple) ─────────────────────────
+color C_GOLD   = #D4AF37
+color C_SILVER = #CBD5E1
+color C_BULL   = #10B981
+color C_BEAR   = #F43F5E
+color C_BG     = #0B0E14
+color C_MUTED  = #64748B
+
+// ───────────────────────── Inputs ─────────────────────────
+string G_MS  = "1 · Market Structure"
+string G_OB  = "2 · Order Blocks"
+string G_FVG = "3 · Fair Value Gaps"
+string G_LQ  = "4 · Liquidity"
+string G_PD  = "5 · Premium / Discount"
+string G_SG  = "6 · Signal & Trade Setup"
+string G_HUD = "7 · HUD Panel"
+string G_STY = "8 · Style"
+
+bool   showSwingStr = input.bool(true, "Swing BOS / CHoCH", group = G_MS)
+int    swingLen     = input.int(20, "Swing length", minval = 3, maxval = 200, group = G_MS, tooltip = "Pivot bars on each side used to detect swing highs / lows. Larger = fewer, stronger swings.")
+bool   showIntStr   = input.bool(true, "Internal BOS / CHoCH", group = G_MS)
+int    intLen       = input.int(5, "Internal length", minval = 2, maxval = 50, group = G_MS)
+string brkMode      = input.string("Close", "Break confirmation", options = ["Close", "Wick"], group = G_MS, tooltip = "Close = structure breaks only when a candle closes beyond the level (fewer fake breaks).")
+bool   showStrLines = input.bool(true, "Show structure lines", group = G_MS)
+bool   showStrLabs  = input.bool(true, "Show structure labels", group = G_MS)
+
+bool   showBullOb   = input.bool(true, "Bullish order blocks", group = G_OB)
+bool   showBearOb   = input.bool(true, "Bearish order blocks", group = G_OB)
+int    maxOb        = input.int(5, "Max order blocks per side", minval = 1, maxval = 20, group = G_OB)
+string obMitMode    = input.string("Close", "Mitigation by", options = ["Close", "Wick"], group = G_OB, tooltip = "Close = an OB is mitigated when a candle closes through its far edge. Wick = when a wick trades through it.")
+string obMitShow    = input.string("Hide", "Mitigated order blocks", options = ["Hide", "Fade", "Keep"], group = G_OB)
+bool   obUseBody    = input.bool(false, "Use candle body for OB zone", group = G_OB)
+
+bool   showFvg      = input.bool(true, "Show fair value gaps", group = G_FVG)
+float  fvgMinAtr    = input.float(0.15, "Min FVG size (× ATR)", minval = 0.0, step = 0.05, group = G_FVG, tooltip = "Filters tiny gaps. 0 = show all gaps.")
+int    maxFvg       = input.int(6, "Max FVGs per side", minval = 1, maxval = 20, group = G_FVG)
+bool   fvgExtend    = input.bool(true, "Extend open FVGs to the right", group = G_FVG)
+string fvgFillMode  = input.string("Wick", "FVG filled by", options = ["Wick", "Close"], group = G_FVG)
+
+bool   showEq       = input.bool(true, "EQH / EQL", group = G_LQ)
+bool   showSweep    = input.bool(true, "Liquidity sweep markers", group = G_LQ)
+float  eqTolAtr     = input.float(0.10, "EQH / EQL tolerance (× ATR)", minval = 0.0, step = 0.05, group = G_LQ)
+int    sweepKeep    = input.int(30, "Max sweep markers kept", minval = 1, maxval = 60, group = G_LQ)
+
+bool   showPD       = input.bool(false, "Show premium / discount zones", group = G_PD)
+
+bool   showSignals  = input.bool(true, "Show entry signals", group = G_SG)
+bool   showTps      = input.bool(true, "Show TP1 / TP2 / TP3 lines & labels", group = G_SG)
+bool   showSlLine   = input.bool(true, "Show SL line & label", group = G_SG)
+bool   showBoxes    = input.bool(true, "Show risk / reward boxes", group = G_SG)
+string trigMode     = input.string("Balanced", "Trigger mode", options = ["Conservative", "Balanced", "Aggressive"], group = G_SG, tooltip = "Conservative = trend structure + pullback into OB, then a confirmation close. Balanced = structure + pullback into OB or FVG, then confirmation. Aggressive = liquidity sweep reversal confirmed by an internal structure shift.")
+int    pbWindow     = input.int(12, "Pullback / sweep memory (bars)", minval = 2, maxval = 100, group = G_SG)
+int    cooldown     = input.int(10, "Cooldown between setups (bars)", minval = 0, maxval = 500, group = G_SG)
+float  slAtrBuffer  = input.float(0.25, "SL buffer (× ATR)", minval = 0.0, step = 0.05, group = G_SG)
+float  minSlAtr     = input.float(0.50, "Minimum SL distance (× ATR)", minval = 0.0, step = 0.05, group = G_SG, tooltip = "Stops that would be closer than this are pushed out, so tiny timeframes, gold and indices are not stopped by normal noise.")
+float  tp1R         = input.float(1.5, "TP1 (R multiple)", minval = 0.1, step = 0.1, group = G_SG)
+float  tp2R         = input.float(2.5, "TP2 (R multiple)", minval = 0.1, step = 0.1, group = G_SG)
+float  tp3R         = input.float(4.0, "TP3 (R multiple)", minval = 0.1, step = 0.1, group = G_SG)
+int    maxSetupBars = input.int(300, "Max setup duration (bars)", minval = 10, maxval = 2000, group = G_SG, tooltip = "An open setup that hits neither SL nor TP3 within this many bars is closed as expired.")
+bool   keepHistory  = input.bool(true, "Keep finished setups on chart", group = G_SG)
+int    histKeep     = input.int(5, "Finished setups kept", minval = 1, maxval = 10, group = G_SG)
+
+bool   showHud      = input.bool(true, "Show HUD panel", group = G_HUD)
+string hudPosIn     = input.string("Top Right", "HUD position", options = ["Top Right", "Top Left", "Bottom Right", "Bottom Left", "Middle Right"], group = G_HUD)
+string hudSizeIn    = input.string("Small", "HUD text size", options = ["Tiny", "Small", "Normal"], group = G_HUD)
+
+color  bullCol      = input.color(#10B981, "Bullish", group = G_STY)
+color  bearCol      = input.color(#F43F5E, "Bearish", group = G_STY)
+color  goldCol      = input.color(#D4AF37, "Accent (gold)", group = G_STY)
+
+// ───────────────────────── Types ─────────────────────────
+type Pivot
+    float price
+    int   idx
+    bool  broken
+
+type Zone
+    float top
+    float bot
+    int   left
+    int   dir
+    bool  dead
+    box   bx
+
+type Setup
+    int   dir
+    int   startBar
+    float entry
+    float sl
+    float tp1
+    float tp2
+    float tp3
+    bool  hit1
+    bool  hit2
+    bool  active
+    box   riskBx
+    box   rewBx
+    line  entryLn
+    line  slLn
+    line  tp1Ln
+    line  tp2Ln
+    line  tp3Ln
+    label entryLb
+    label slLb
+    label tp1Lb
+    label tp2Lb
+    label tp3Lb
+    label endLb
+
+// ───────────────────────── Helpers ─────────────────────────
+f_px(float p) =>
+    str.tostring(p, format.mintick)
+
+f_r(float r) =>
+    str.tostring(r, "#.##") + "R"
+
+f_keepLabel(array<label> arr, label lb, int maxN) =>
+    array.push(arr, lb)
+    if array.size(arr) > maxN
+        label.delete(array.shift(arr))
+
+f_keepLine(array<line> arr, line ln, int maxN) =>
+    array.push(arr, ln)
+    if array.size(arr) > maxN
+        line.delete(array.shift(arr))
+
+// Lowest low / highest high between two bar indexes (inclusive), measured from the current bar.
+f_lowestBetween(int fromIdx, int toIdx) =>
+    float v = low
+    int a = math.max(bar_index - fromIdx, 0)
+    int b = math.max(bar_index - toIdx, 0)
+    int lo = math.min(a, b)
+    int hi = math.max(a, b)
+    if hi >= lo
+        for k = lo to hi
+            v := math.min(v, low[k])
+    v
+
+f_highestBetween(int fromIdx, int toIdx) =>
+    float v = high
+    int a = math.max(bar_index - fromIdx, 0)
+    int b = math.max(bar_index - toIdx, 0)
+    int lo = math.min(a, b)
+    int hi = math.max(a, b)
+    if hi >= lo
+        for k = lo to hi
+            v := math.max(v, high[k])
+    v
+
+// ───────────────────────── Global calculations ─────────────────────────
+float atr = ta.atr(14)
+float atrSafe = na(atr) ? syminfo.mintick * 10 : atr
+
+float swPh  = ta.pivothigh(high, swingLen, swingLen)
+float swPl  = ta.pivotlow(low, swingLen, swingLen)
+float inPh  = ta.pivothigh(high, intLen, intLen)
+float inPl  = ta.pivotlow(low, intLen, intLen)
+
+bool confirmed = barstate.isconfirmed
+bool useClose  = brkMode == "Close"
+float brkUpSrc = useClose ? close : high
+float brkDnSrc = useClose ? close : low
+
+// ───────────────────────── Swing structure ─────────────────────────
+var Pivot swHigh = Pivot.new(na, na, true)
+var Pivot swLow  = Pivot.new(na, na, true)
+var Pivot prevSwHigh = Pivot.new(na, na, true)
+var Pivot prevSwLow  = Pivot.new(na, na, true)
+var int swingTrend = 0
+var array<label> structLabels = array.new<label>()
+var array<line>  structLines  = array.new<line>()
+
+bool bullSweep = false
+bool bearSweep = false
+
+var array<label> sweepLabels = array.new<label>()
+
+if not na(swPh)
+    prevSwHigh := Pivot.new(swHigh.price, swHigh.idx, swHigh.broken)
+    swHigh := Pivot.new(swPh, bar_index - swingLen, false)
+    if showEq and not na(prevSwHigh.price) and math.abs(prevSwHigh.price - swPh) <= eqTolAtr * atrSafe
+        line eqLn = line.new(prevSwHigh.idx, prevSwHigh.price, bar_index - swingLen, swPh, color = color.new(goldCol, 20), style = line.style_dotted, width = 1)
+        f_keepLine(structLines, eqLn, 60)
+        label eqLb = label.new(bar_index - swingLen, swPh, "EQH", style = label.style_label_down, color = color.new(C_BG, 100), textcolor = goldCol, size = size.tiny)
+        f_keepLabel(structLabels, eqLb, 60)
+
+if not na(swPl)
+    prevSwLow := Pivot.new(swLow.price, swLow.idx, swLow.broken)
+    swLow := Pivot.new(swPl, bar_index - swingLen, false)
+    if showEq and not na(prevSwLow.price) and math.abs(prevSwLow.price - swPl) <= eqTolAtr * atrSafe
+        line eqlLn = line.new(prevSwLow.idx, prevSwLow.price, bar_index - swingLen, swPl, color = color.new(goldCol, 20), style = line.style_dotted, width = 1)
+        f_keepLine(structLines, eqlLn, 60)
+        label eqlLb = label.new(bar_index - swingLen, swPl, "EQL", style = label.style_label_up, color = color.new(C_BG, 100), textcolor = goldCol, size = size.tiny)
+        f_keepLabel(structLabels, eqlLb, 60)
+
+bool swingBullBreak = false
+bool swingBearBreak = false
+string swingBullTag = ""
+string swingBearTag = ""
+
+if confirmed and not na(swHigh.price) and not swHigh.broken and brkUpSrc > swHigh.price
+    swingBullBreak := true
+    swingBullTag := swingTrend == -1 ? "CHoCH" : "BOS"
+    swHigh.broken := true
+    swingTrend := 1
+    if showSwingStr and showStrLines
+        line sLn = line.new(swHigh.idx, swHigh.price, bar_index, swHigh.price, color = bullCol, width = 1)
+        f_keepLine(structLines, sLn, 60)
+    if showSwingStr and showStrLabs
+        label sLb = label.new(int(math.avg(swHigh.idx, bar_index)), swHigh.price, swingBullTag, style = label.style_label_down, color = color.new(C_BG, 100), textcolor = bullCol, size = size.small)
+        f_keepLabel(structLabels, sLb, 60)
+
+if confirmed and not na(swLow.price) and not swLow.broken and brkDnSrc < swLow.price
+    swingBearBreak := true
+    swingBearTag := swingTrend == 1 ? "CHoCH" : "BOS"
+    swLow.broken := true
+    swingTrend := -1
+    if showSwingStr and showStrLines
+        line sLn2 = line.new(swLow.idx, swLow.price, bar_index, swLow.price, color = bearCol, width = 1)
+        f_keepLine(structLines, sLn2, 60)
+    if showSwingStr and showStrLabs
+        label sLb2 = label.new(int(math.avg(swLow.idx, bar_index)), swLow.price, swingBearTag, style = label.style_label_up, color = color.new(C_BG, 100), textcolor = bearCol, size = size.small)
+        f_keepLabel(structLabels, sLb2, 60)
+
+// Liquidity sweeps of the latest swing high / low (wick beyond, close back inside)
+if confirmed and not na(swHigh.price) and not swHigh.broken and high > swHigh.price and close < swHigh.price
+    bearSweep := true
+    if showSweep
+        label swLb = label.new(bar_index, high, "Sweep", style = label.style_label_down, color = color.new(goldCol, 15), textcolor = C_BG, size = size.tiny)
+        f_keepLabel(sweepLabels, swLb, sweepKeep)
+
+if confirmed and not na(swLow.price) and not swLow.broken and low < swLow.price and close > swLow.price
+    bullSweep := true
+    if showSweep
+        label swLb2 = label.new(bar_index, low, "Sweep", style = label.style_label_up, color = color.new(goldCol, 15), textcolor = C_BG, size = size.tiny)
+        f_keepLabel(sweepLabels, swLb2, sweepKeep)
+
+// ───────────────────────── Internal structure ─────────────────────────
+var Pivot inHigh = Pivot.new(na, na, true)
+var Pivot inLow  = Pivot.new(na, na, true)
+var int internalTrend = 0
+
+if not na(inPh)
+    inHigh := Pivot.new(inPh, bar_index - intLen, false)
+if not na(inPl)
+    inLow := Pivot.new(inPl, bar_index - intLen, false)
+
+bool intBullBreak = false
+bool intBearBreak = false
+
+if confirmed and not na(inHigh.price) and not inHigh.broken and brkUpSrc > inHigh.price
+    intBullBreak := true
+    string iTag = internalTrend == -1 ? "CHoCH" : "BOS"
+    inHigh.broken := true
+    internalTrend := 1
+    if showIntStr and showStrLines
+        line iLn = line.new(inHigh.idx, inHigh.price, bar_index, inHigh.price, color = color.new(bullCol, 35), style = line.style_dashed, width = 1)
+        f_keepLine(structLines, iLn, 60)
+    if showIntStr and showStrLabs
+        label iLb = label.new(int(math.avg(inHigh.idx, bar_index)), inHigh.price, iTag, style = label.style_label_down, color = color.new(C_BG, 100), textcolor = color.new(bullCol, 20), size = size.tiny)
+        f_keepLabel(structLabels, iLb, 60)
+
+if confirmed and not na(inLow.price) and not inLow.broken and brkDnSrc < inLow.price
+    intBearBreak := true
+    string iTag2 = internalTrend == 1 ? "CHoCH" : "BOS"
+    inLow.broken := true
+    internalTrend := -1
+    if showIntStr and showStrLines
+        line iLn2 = line.new(inLow.idx, inLow.price, bar_index, inLow.price, color = color.new(bearCol, 35), style = line.style_dashed, width = 1)
+        f_keepLine(structLines, iLn2, 60)
+    if showIntStr and showStrLabs
+        label iLb2 = label.new(int(math.avg(inLow.idx, bar_index)), inLow.price, iTag2, style = label.style_label_up, color = color.new(C_BG, 100), textcolor = color.new(bearCol, 20), size = size.tiny)
+        f_keepLabel(structLabels, iLb2, 60)
+
+// ───────────────────────── Order blocks ─────────────────────────
+var array<Zone> bullObs = array.new<Zone>()
+var array<Zone> bearObs = array.new<Zone>()
+
+f_findOb(int dir, int fromIdx) =>
+    // dir = 1: last bearish candle before the bullish break; dir = -1: last bullish candle before the bearish break
+    float top = na
+    float bot = na
+    int idx = na
+    int span = math.min(bar_index - fromIdx, 300)
+    if span >= 1 and not na(fromIdx)
+        float ext = dir == 1 ? high : low
+        int extK = 0
+        for k = 0 to span
+            if dir == 1 ? low[k] < ext : high[k] > ext
+                ext := dir == 1 ? low[k] : high[k]
+                extK := k
+        bool opp = dir == 1 ? close[extK] < open[extK] : close[extK] > open[extK]
+        int pick = extK
+        if not opp and extK < span
+            for k = extK + 1 to span
+                bool o2 = dir == 1 ? close[k] < open[k] : close[k] > open[k]
+                if o2
+                    pick := k
+                    break
+        top := obUseBody ? math.max(open[pick], close[pick]) : high[pick]
+        bot := obUseBody ? math.min(open[pick], close[pick]) : low[pick]
+        idx := bar_index - pick
+    [top, bot, idx]
+
+f_trimZones(array<Zone> zs, int maxN) =>
+    if array.size(zs) > maxN
+        for i = array.size(zs) - 1 to 0
+            if array.size(zs) > maxN
+                Zone z = array.get(zs, i)
+                if z.dead
+                    box.delete(z.bx)
+                    array.remove(zs, i)
+    while array.size(zs) > maxN
+        Zone zOld = array.shift(zs)
+        box.delete(zOld.bx)
+
+if swingBullBreak or intBullBreak
+    int originIdx = swingBullBreak ? swHigh.idx : inHigh.idx
+    [obTop, obBot, obIdx] = f_findOb(1, originIdx)
+    if not na(obTop)
+        box obBox = box.new(obIdx, obTop, bar_index, obBot, border_color = color.new(bullCol, showBullOb ? 40 : 100), bgcolor = color.new(bullCol, showBullOb ? 85 : 100), extend = extend.right)
+        array.push(bullObs, Zone.new(obTop, obBot, obIdx, 1, false, obBox))
+        f_trimZones(bullObs, maxOb)
+
+if swingBearBreak or intBearBreak
+    int originIdxB = swingBearBreak ? swLow.idx : inLow.idx
+    [obTopB, obBotB, obIdxB] = f_findOb(-1, originIdxB)
+    if not na(obTopB)
+        box obBoxB = box.new(obIdxB, obTopB, bar_index, obBotB, border_color = color.new(bearCol, showBearOb ? 40 : 100), bgcolor = color.new(bearCol, showBearOb ? 85 : 100), extend = extend.right)
+        array.push(bearObs, Zone.new(obTopB, obBotB, obIdxB, -1, false, obBoxB))
+        f_trimZones(bearObs, maxOb)
+
+// Mitigation + touch detection
+bool bullObTouch = false
+bool bearObTouch = false
+float bullObBotTouched = na
+float bearObTopTouched = na
+bool obCloseMit = obMitMode == "Close"
+
+if array.size(bullObs) > 0
+    for i = array.size(bullObs) - 1 to 0
+        Zone z = array.get(bullObs, i)
+        if not z.dead and bar_index > z.left
+            if confirmed and low <= z.top and high >= z.bot
+                bullObTouch := true
+                bullObBotTouched := na(bullObBotTouched) ? z.bot : math.min(bullObBotTouched, z.bot)
+            bool mit = obCloseMit ? close < z.bot : low < z.bot
+            if confirmed and mit
+                z.dead := true
+                if obMitShow == "Hide"
+                    box.delete(z.bx)
+                    array.remove(bullObs, i)
+                else if obMitShow == "Fade"
+                    z.bx.set_bgcolor(color.new(bullCol, showBullOb ? 95 : 100))
+                    z.bx.set_border_color(color.new(bullCol, showBullOb ? 80 : 100))
+                    z.bx.set_extend(extend.none)
+                    z.bx.set_right(bar_index)
+
+if array.size(bearObs) > 0
+    for i = array.size(bearObs) - 1 to 0
+        Zone z = array.get(bearObs, i)
+        if not z.dead and bar_index > z.left
+            if confirmed and high >= z.bot and low <= z.top
+                bearObTouch := true
+                bearObTopTouched := na(bearObTopTouched) ? z.top : math.max(bearObTopTouched, z.top)
+            bool mit = obCloseMit ? close > z.top : high > z.top
+            if confirmed and mit
+                z.dead := true
+                if obMitShow == "Hide"
+                    box.delete(z.bx)
+                    array.remove(bearObs, i)
+                else if obMitShow == "Fade"
+                    z.bx.set_bgcolor(color.new(bearCol, showBearOb ? 95 : 100))
+                    z.bx.set_border_color(color.new(bearCol, showBearOb ? 80 : 100))
+                    z.bx.set_extend(extend.none)
+                    z.bx.set_right(bar_index)
+
+// ───────────────────────── Fair value gaps ─────────────────────────
+var array<Zone> bullFvgs = array.new<Zone>()
+var array<Zone> bearFvgs = array.new<Zone>()
+
+bool bullFvgNew = confirmed and low > high[2] and close[1] > high[2] and (low - high[2]) >= fvgMinAtr * atrSafe
+bool bearFvgNew = confirmed and high < low[2] and close[1] < low[2] and (low[2] - high) >= fvgMinAtr * atrSafe
+
+if bullFvgNew
+    box fb = box.new(bar_index - 2, low, bar_index, high[2], border_color = color.new(bullCol, showFvg ? 70 : 100), bgcolor = color.new(bullCol, showFvg ? 90 : 100), extend = fvgExtend ? extend.right : extend.none)
+    array.push(bullFvgs, Zone.new(low, high[2], bar_index - 2, 1, false, fb))
+    f_trimZones(bullFvgs, maxFvg)
+
+if bearFvgNew
+    box fb2 = box.new(bar_index - 2, low[2], bar_index, high, border_color = color.new(bearCol, showFvg ? 70 : 100), bgcolor = color.new(bearCol, showFvg ? 90 : 100), extend = fvgExtend ? extend.right : extend.none)
+    array.push(bearFvgs, Zone.new(low[2], high, bar_index - 2, -1, false, fb2))
+    f_trimZones(bearFvgs, maxFvg)
+
+bool bullFvgTouch = false
+bool bearFvgTouch = false
+float bullFvgBotTouched = na
+float bearFvgTopTouched = na
+bool fvgCloseFill = fvgFillMode == "Close"
+
+if array.size(bullFvgs) > 0
+    for i = array.size(bullFvgs) - 1 to 0
+        Zone z = array.get(bullFvgs, i)
+        if bar_index > z.left + 2
+            if confirmed and low <= z.top and high >= z.bot
+                bullFvgTouch := true
+                bullFvgBotTouched := na(bullFvgBotTouched) ? z.bot : math.min(bullFvgBotTouched, z.bot)
+            bool filled = fvgCloseFill ? close < z.bot : low <= z.bot
+            if confirmed and filled
+                box.delete(z.bx)
+                array.remove(bullFvgs, i)
+
+if array.size(bearFvgs) > 0
+    for i = array.size(bearFvgs) - 1 to 0
+        Zone z = array.get(bearFvgs, i)
+        if bar_index > z.left + 2
+            if confirmed and high >= z.bot and low <= z.top
+                bearFvgTouch := true
+                bearFvgTopTouched := na(bearFvgTopTouched) ? z.top : math.max(bearFvgTopTouched, z.top)
+            bool filled = fvgCloseFill ? close > z.top : high >= z.top
+            if confirmed and filled
+                box.delete(z.bx)
+                array.remove(bearFvgs, i)
+
+// ───────────────────────── Premium / Discount ─────────────────────────
+var box pdPremBx = na
+var box pdDiscBx = na
+var line pdEqLn = na
+var label pdPremLb = na
+var label pdDiscLb = na
+var label pdEqLb = na
+
+float rangeHi = swHigh.price
+float rangeLo = swLow.price
+bool rangeOk = not na(rangeHi) and not na(rangeLo) and rangeHi > rangeLo
+float eqLevel = rangeOk ? (rangeHi + rangeLo) / 2 : na
+string pdState = not rangeOk ? "—" : close > eqLevel ? "Premium" : close < eqLevel ? "Discount" : "Equilibrium"
+
+if showPD and rangeOk and barstate.islast
+    int leftPd = math.min(nz(swHigh.idx, bar_index), nz(swLow.idx, bar_index))
+    box.delete(pdPremBx)
+    box.delete(pdDiscBx)
+    line.delete(pdEqLn)
+    label.delete(pdPremLb)
+    label.delete(pdDiscLb)
+    label.delete(pdEqLb)
+    pdPremBx := box.new(leftPd, rangeHi, bar_index + 5, eqLevel, border_color = color.new(bearCol, 70), bgcolor = color.new(bearCol, 92))
+    pdDiscBx := box.new(leftPd, eqLevel, bar_index + 5, rangeLo, border_color = color.new(bullCol, 70), bgcolor = color.new(bullCol, 92))
+    pdEqLn := line.new(leftPd, eqLevel, bar_index + 5, eqLevel, color = color.new(goldCol, 20), style = line.style_dashed)
+    pdPremLb := label.new(bar_index + 5, rangeHi, "Premium", style = label.style_label_left, color = color.new(C_BG, 100), textcolor = bearCol, size = size.small)
+    pdDiscLb := label.new(bar_index + 5, rangeLo, "Discount", style = label.style_label_left, color = color.new(C_BG, 100), textcolor = bullCol, size = size.small)
+    pdEqLb := label.new(bar_index + 5, eqLevel, "EQ 50% " + f_px(eqLevel), style = label.style_label_left, color = color.new(C_BG, 100), textcolor = goldCol, size = size.small)
+
+// ───────────────────────── Signals ─────────────────────────
+var int lastBullObTouch  = na
+var int lastBearObTouch  = na
+var int lastBullFvgTouch = na
+var int lastBearFvgTouch = na
+var int lastBullSweep    = na
+var int lastBearSweep    = na
+var float lastBullSweepLow  = na
+var float lastBearSweepHigh = na
+
+if bullObTouch
+    lastBullObTouch := bar_index
+if bearObTouch
+    lastBearObTouch := bar_index
+if bullFvgTouch
+    lastBullFvgTouch := bar_index
+if bearFvgTouch
+    lastBearFvgTouch := bar_index
+if bullSweep
+    lastBullSweep := bar_index
+    lastBullSweepLow := low
+if bearSweep
+    lastBearSweep := bar_index
+    lastBearSweepHigh := high
+
+f_recent(int b) =>
+    not na(b) and bar_index - b <= pbWindow
+
+bool bullConfirm = close > open and close > high[1]
+bool bearConfirm = close < open and close < low[1]
+
+bool longRaw = false
+bool shortRaw = false
+
+if trigMode == "Conservative"
+    longRaw := swingTrend == 1 and f_recent(lastBullObTouch) and bullConfirm and close > nz(bullObBotTouched[1], low)
+    shortRaw := swingTrend == -1 and f_recent(lastBearObTouch) and bearConfirm and close < nz(bearObTopTouched[1], high)
+else if trigMode == "Balanced"
+    longRaw := swingTrend == 1 and (f_recent(lastBullObTouch) or f_recent(lastBullFvgTouch)) and bullConfirm
+    shortRaw := swingTrend == -1 and (f_recent(lastBearObTouch) or f_recent(lastBearFvgTouch)) and bearConfirm
+else
+    longRaw := f_recent(lastBullSweep) and (intBullBreak or swingBullBreak or bullConfirm) and close > open
+    shortRaw := f_recent(lastBearSweep) and (intBearBreak or swingBearBreak or bearConfirm) and close < open
+
+longRaw := confirmed and longRaw
+shortRaw := confirmed and shortRaw
+
+// ───────────────────────── Setup management ─────────────────────────
+var Setup cur = na
+var array<Setup> doneSetups = array.new<Setup>()
+var int lastSignalBar = na
+var string lastResult = "—"
+
+bool longSignal  = false
+bool shortSignal = false
+bool tp1Event    = false
+bool tp2Event    = false
+bool tp3Event    = false
+bool slEvent     = false
+
+f_deleteSetup(Setup s) =>
+    box.delete(s.riskBx)
+    box.delete(s.rewBx)
+    line.delete(s.entryLn)
+    line.delete(s.slLn)
+    line.delete(s.tp1Ln)
+    line.delete(s.tp2Ln)
+    line.delete(s.tp3Ln)
+    label.delete(s.entryLb)
+    label.delete(s.slLb)
+    label.delete(s.tp1Lb)
+    label.delete(s.tp2Lb)
+    label.delete(s.tp3Lb)
+    label.delete(s.endLb)
+
+f_newSetup(int dir, float entryPx, float slPx) =>
+    float risk = math.abs(entryPx - slPx)
+    float t1 = dir == 1 ? entryPx + tp1R * risk : entryPx - tp1R * risk
+    float t2 = dir == 1 ? entryPx + tp2R * risk : entryPx - tp2R * risk
+    float t3 = dir == 1 ? entryPx + tp3R * risk : entryPx - tp3R * risk
+    int rightEdge = bar_index + 3
+    box riskB = box.new(bar_index, math.max(entryPx, slPx), rightEdge, math.min(entryPx, slPx), border_color = color.new(bearCol, showBoxes ? 60 : 100), bgcolor = color.new(bearCol, showBoxes ? 85 : 100))
+    box rewB = box.new(bar_index, math.max(t3, entryPx), rightEdge, math.min(t3, entryPx), border_color = color.new(bullCol, showBoxes ? 60 : 100), bgcolor = color.new(bullCol, showBoxes ? 88 : 100))
+    line eLn = line.new(bar_index, entryPx, rightEdge, entryPx, color = showSignals ? goldCol : color.new(goldCol, 100), width = 2)
+    line sLn = line.new(bar_index, slPx, rightEdge, slPx, color = showSlLine ? bearCol : color.new(bearCol, 100), style = line.style_dashed)
+    line l1 = line.new(bar_index, t1, rightEdge, t1, color = showTps ? bullCol : color.new(bullCol, 100), style = line.style_dotted)
+    line l2 = line.new(bar_index, t2, rightEdge, t2, color = showTps ? bullCol : color.new(bullCol, 100), style = line.style_dotted)
+    line l3 = line.new(bar_index, t3, rightEdge, t3, color = showTps ? bullCol : color.new(bullCol, 100), style = line.style_dotted)
+    label eLb = label.new(rightEdge, entryPx, (dir == 1 ? "LONG " : "SHORT ") + "ENTRY " + f_px(entryPx), style = label.style_label_left, color = color.new(goldCol, showSignals ? 10 : 100), textcolor = showSignals ? C_BG : color.new(C_BG, 100), size = size.small)
+    label sLb = label.new(rightEdge, slPx, "SL " + f_px(slPx), style = label.style_label_left, color = color.new(bearCol, showSlLine ? 15 : 100), textcolor = showSlLine ? C_SILVER : color.new(C_SILVER, 100), size = size.small)
+    label t1Lb = label.new(rightEdge, t1, "TP1 " + f_px(t1) + " · " + f_r(tp1R), style = label.style_label_left, color = color.new(bullCol, showTps ? 15 : 100), textcolor = showTps ? C_BG : color.new(C_BG, 100), size = size.small)
+    label t2Lb = label.new(rightEdge, t2, "TP2 " + f_px(t2) + " · " + f_r(tp2R), style = label.style_label_left, color = color.new(bullCol, showTps ? 15 : 100), textcolor = showTps ? C_BG : color.new(C_BG, 100), size = size.small)
+    label t3Lb = label.new(rightEdge, t3, "TP3 " + f_px(t3) + " · " + f_r(tp3R), style = label.style_label_left, color = color.new(bullCol, showTps ? 15 : 100), textcolor = showTps ? C_BG : color.new(C_BG, 100), size = size.small)
+    Setup.new(dir, bar_index, entryPx, slPx, t1, t2, t3, false, false, true, riskB, rewB, eLn, sLn, l1, l2, l3, eLb, sLb, t1Lb, t2Lb, t3Lb, na)
+
+f_moveSetup(Setup s, int rightEdge) =>
+    s.riskBx.set_right(rightEdge)
+    s.rewBx.set_right(rightEdge)
+    s.entryLn.set_x2(rightEdge)
+    s.slLn.set_x2(rightEdge)
+    s.tp1Ln.set_x2(rightEdge)
+    s.tp2Ln.set_x2(rightEdge)
+    s.tp3Ln.set_x2(rightEdge)
+    s.entryLb.set_x(rightEdge)
+    s.slLb.set_x(rightEdge)
+    s.tp1Lb.set_x(rightEdge)
+    s.tp2Lb.set_x(rightEdge)
+    s.tp3Lb.set_x(rightEdge)
+
+// Manage the active setup first (only bars after the entry bar)
+if not na(cur)
+    if cur.active and confirmed and bar_index > cur.startBar
+        bool isLong = cur.dir == 1
+        bool slHit = isLong ? low <= cur.sl : high >= cur.sl
+        bool t1Hit = isLong ? high >= cur.tp1 : low <= cur.tp1
+        bool t2Hit = isLong ? high >= cur.tp2 : low <= cur.tp2
+        bool t3Hit = isLong ? high >= cur.tp3 : low <= cur.tp3
+        bool expired = bar_index - cur.startBar >= maxSetupBars
+        if slHit
+            slEvent := true
+            cur.active := false
+            lastResult := cur.hit1 ? "SL after TP1" : "SL hit"
+            cur.endLb := label.new(bar_index, isLong ? low : high, "SL", style = isLong ? label.style_label_up : label.style_label_down, color = color.new(bearCol, 10), textcolor = C_SILVER, size = size.small)
+        else
+            if t1Hit and not cur.hit1
+                cur.hit1 := true
+                tp1Event := true
+                cur.tp1Lb.set_text("TP1 ✓ " + f_px(cur.tp1))
+            if t2Hit and not cur.hit2
+                cur.hit2 := true
+                tp2Event := true
+                cur.tp2Lb.set_text("TP2 ✓ " + f_px(cur.tp2))
+            if t3Hit
+                tp3Event := true
+                cur.active := false
+                lastResult := "TP3 hit"
+                cur.tp3Lb.set_text("TP3 ✓ " + f_px(cur.tp3))
+                cur.endLb := label.new(bar_index, isLong ? high : low, "TP3", style = isLong ? label.style_label_down : label.style_label_up, color = color.new(bullCol, 10), textcolor = C_BG, size = size.small)
+            else if expired
+                cur.active := false
+                lastResult := "Expired"
+                cur.endLb := label.new(bar_index, close, "Expired", style = label.style_label_left, color = color.new(C_MUTED, 20), textcolor = C_SILVER, size = size.tiny)
+        if cur.active
+            f_moveSetup(cur, bar_index + 3)
+        else
+            f_moveSetup(cur, bar_index)
+            if not keepHistory
+                f_deleteSetup(cur)
+            else
+                array.push(doneSetups, cur)
+                if array.size(doneSetups) > histKeep
+                    f_deleteSetup(array.shift(doneSetups))
+
+bool setupBusy = not na(cur) ? cur.active : false
+bool cooled = na(lastSignalBar) or bar_index - lastSignalBar > cooldown
+
+if longRaw and not shortRaw and not setupBusy and cooled
+    float baseLow = f_lowestBetween(bar_index - pbWindow, bar_index)
+    if trigMode == "Aggressive" and not na(lastBullSweepLow)
+        baseLow := math.min(baseLow, lastBullSweepLow)
+    if not na(swLow.price) and swLow.price < close
+        baseLow := math.min(baseLow, swLow.price)
+    float slPx = baseLow - slAtrBuffer * atrSafe
+    if close - slPx < minSlAtr * atrSafe
+        slPx := close - minSlAtr * atrSafe
+    if not na(cur) and not keepHistory
+        f_deleteSetup(cur)
+    cur := f_newSetup(1, close, slPx)
+    longSignal := true
+    lastSignalBar := bar_index
+    lastResult := "Active LONG"
+    if showSignals
+        label sigLb = label.new(bar_index, low, "LONG", style = label.style_label_up, color = color.new(bullCol, 0), textcolor = C_BG, size = size.small)
+        f_keepLabel(sweepLabels, sigLb, sweepKeep + 20)
+
+if shortRaw and not longRaw and not setupBusy and cooled
+    float baseHigh = f_highestBetween(bar_index - pbWindow, bar_index)
+    if trigMode == "Aggressive" and not na(lastBearSweepHigh)
+        baseHigh := math.max(baseHigh, lastBearSweepHigh)
+    if not na(swHigh.price) and swHigh.price > close
+        baseHigh := math.max(baseHigh, swHigh.price)
+    float slPxS = baseHigh + slAtrBuffer * atrSafe
+    if slPxS - close < minSlAtr * atrSafe
+        slPxS := close + minSlAtr * atrSafe
+    if not na(cur) and not keepHistory
+        f_deleteSetup(cur)
+    cur := f_newSetup(-1, close, slPxS)
+    shortSignal := true
+    lastSignalBar := bar_index
+    lastResult := "Active SHORT"
+    if showSignals
+        label sigLbS = label.new(bar_index, high, "SHORT", style = label.style_label_down, color = color.new(bearCol, 0), textcolor = C_SILVER, size = size.small)
+        f_keepLabel(sweepLabels, sigLbS, sweepKeep + 20)
+
+// ───────────────────────── HUD ─────────────────────────
+f_pos(string p) =>
+    switch p
+        "Top Left" => position.top_left
+        "Bottom Right" => position.bottom_right
+        "Bottom Left" => position.bottom_left
+        "Middle Right" => position.middle_right
+        => position.top_right
+
+f_size(string s) =>
+    switch s
+        "Tiny" => size.tiny
+        "Normal" => size.normal
+        => size.small
+
+var table hud = table.new(f_pos(hudPosIn), 2, 11, bgcolor = color.new(C_BG, 8), border_color = color.new(goldCol, 55), border_width = 1, frame_color = color.new(goldCol, 35), frame_width = 1)
+
+if showHud and barstate.islast
+    string ts = f_size(hudSizeIn)
+    string swTxt = swingTrend == 1 ? "Bullish" : swingTrend == -1 ? "Bearish" : "Neutral"
+    string inTxt = internalTrend == 1 ? "Bullish" : internalTrend == -1 ? "Bearish" : "Neutral"
+    color swCol = swingTrend == 1 ? bullCol : swingTrend == -1 ? bearCol : C_SILVER
+    color inCol = internalTrend == 1 ? bullCol : internalTrend == -1 ? bearCol : C_SILVER
+    color pdCol = pdState == "Premium" ? bearCol : pdState == "Discount" ? bullCol : goldCol
+    bool hasSetup = not na(cur)
+    string dirTxt = not hasSetup ? "—" : (cur.dir == 1 ? "LONG" : "SHORT") + (cur.active ? " · active" : " · " + lastResult)
+    color dirCol = not hasSetup ? C_SILVER : cur.dir == 1 ? bullCol : bearCol
+    table.cell(hud, 0, 0, "SEALEDACCORD", text_color = goldCol, text_size = ts, text_halign = text.align_left)
+    table.cell(hud, 1, 0, "SMC SUITE", text_color = C_SILVER, text_size = ts, text_halign = text.align_right)
+    table.cell(hud, 0, 1, "Swing trend", text_color = C_SILVER, text_size = ts, text_halign = text.align_left)
+    table.cell(hud, 1, 1, swTxt, text_color = swCol, text_size = ts, text_halign = text.align_right)
+    table.cell(hud, 0, 2, "Internal trend", text_color = C_SILVER, text_size = ts, text_halign = text.align_left)
+    table.cell(hud, 1, 2, inTxt, text_color = inCol, text_size = ts, text_halign = text.align_right)
+    table.cell(hud, 0, 3, "Zone", text_color = C_SILVER, text_size = ts, text_halign = text.align_left)
+    table.cell(hud, 1, 3, pdState, text_color = pdCol, text_size = ts, text_halign = text.align_right)
+    table.cell(hud, 0, 4, "Mode", text_color = C_SILVER, text_size = ts, text_halign = text.align_left)
+    table.cell(hud, 1, 4, trigMode, text_color = goldCol, text_size = ts, text_halign = text.align_right)
+    table.cell(hud, 0, 5, "Setup", text_color = C_SILVER, text_size = ts, text_halign = text.align_left)
+    table.cell(hud, 1, 5, dirTxt, text_color = dirCol, text_size = ts, text_halign = text.align_right)
+    table.cell(hud, 0, 6, "Entry", text_color = C_SILVER, text_size = ts, text_halign = text.align_left)
+    table.cell(hud, 1, 6, hasSetup ? f_px(cur.entry) : "—", text_color = goldCol, text_size = ts, text_halign = text.align_right)
+    table.cell(hud, 0, 7, "SL", text_color = C_SILVER, text_size = ts, text_halign = text.align_left)
+    table.cell(hud, 1, 7, hasSetup ? f_px(cur.sl) : "—", text_color = bearCol, text_size = ts, text_halign = text.align_right)
+    table.cell(hud, 0, 8, "TP1", text_color = C_SILVER, text_size = ts, text_halign = text.align_left)
+    table.cell(hud, 1, 8, hasSetup ? f_px(cur.tp1) + " · " + f_r(tp1R) : "—", text_color = bullCol, text_size = ts, text_halign = text.align_right)
+    table.cell(hud, 0, 9, "TP2", text_color = C_SILVER, text_size = ts, text_halign = text.align_left)
+    table.cell(hud, 1, 9, hasSetup ? f_px(cur.tp2) + " · " + f_r(tp2R) : "—", text_color = bullCol, text_size = ts, text_halign = text.align_right)
+    table.cell(hud, 0, 10, "TP3", text_color = C_SILVER, text_size = ts, text_halign = text.align_left)
+    table.cell(hud, 1, 10, hasSetup ? f_px(cur.tp3) + " · " + f_r(tp3R) : "—", text_color = bullCol, text_size = ts, text_halign = text.align_right)
+
+// ───────────────────────── Alerts ─────────────────────────
+alertcondition(longSignal, "SA SMC Long Setup", "SealedAccord SMC: LONG setup confirmed")
+alertcondition(shortSignal, "SA SMC Short Setup", "SealedAccord SMC: SHORT setup confirmed")
+alertcondition(tp1Event, "SA SMC TP1 Hit", "SealedAccord SMC: TP1 reached")
+alertcondition(slEvent, "SA SMC SL Hit", "SealedAccord SMC: SL reached")
+alertcondition(longSignal or shortSignal, "SA SMC Any Setup", "SealedAccord SMC: new setup confirmed")
